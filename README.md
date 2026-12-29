@@ -1,21 +1,48 @@
-# LoL Draft Bayesian Model (`M0 -> M1 -> M2`)
+# Bayesian model of League of Legends drafts
 
-Model bayesian ierarhic pentru draftul din League of Legends (EUW · Diamond+ · 1 patch · PyMC).
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-## Structura proiectului
-- `fetch_data.py` — crawler Riot Match-V5 + Data Dragon → `lol_draft.db` (SQLite)
-- `models.py` — definițiile PyMC pentru `M0` (Bradley-Terry), `M1` (ierarhic pe `(campion, rol)`) și `M2` (+ matrice antisimetrică `W = -W^T` pe clase)
-- `run_analysis.py` — Prior Predictive Check, inferență NUTS, PSIS-LOO (`az.compare`), calibrare PPC (Brier score) și grafice în `plots/`
+How much does the draft decide a League of Legends match? This project fits three Bayesian models in [PyMC](https://www.pymc.io/) to ranked matches (EUW, Diamond and above, a single patch) and compares them.
 
-## Rulare rapidă
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python -m pip install -r requirements.txt
+## Models
 
-# 1. Colectare date (ex. 5000 meciuri)
-$env:RIOT_API_KEY = "RGAPI-..."
-.\.venv\Scripts\python .\fetch_data.py 5000
+| Model | Idea |
+| --- | --- |
+| **M0** | Bradley-Terry: one strength per champion, plus a blue side effect |
+| **M1** | Hierarchical: one strength per champion and role, with partial pooling within each role |
+| **M2** | M1 plus an antisymmetric matrix (`W = -Wᵀ`) for matchups between champion classes |
 
-# 2. Antrenare M0 -> M1 -> M2 + evaluare ArviZ
-.\.venv\Scripts\python .\run_analysis.py
+The analysis runs a prior predictive check, samples with NUTS, compares the models with PSIS-LOO, and checks how well the predicted win probabilities are calibrated (Brier score).
+
+![Model comparison with PSIS-LOO](plots/02_loo_compare.png)
+
+![Calibration of the predicted win probabilities](plots/03_calibration_ppc.png)
+
+## Run
+
+The repo already includes a match database (`lol_draft.db`), so you can go straight to the analysis:
+
+```bash
+git clone https://github.com/alexandru-coman/lol-draft-bayesian.git
+cd lol-draft-bayesian
+pip install -r requirements.txt
+python run_analysis.py
 ```
+
+To collect new matches, set your [Riot API key](https://developer.riotgames.com/) and choose how many you want:
+
+```powershell
+$env:RIOT_API_KEY = "RGAPI-..."
+python fetch_data.py 5000
+```
+
+## Files
+
+- `fetch_data.py`: downloads matches (Riot Match-V5) and champion classes (Data Dragon) into SQLite
+- `models.py`: the three PyMC models
+- `run_analysis.py`: checks, sampling, comparison and plots
+- `plots/`: the generated figures
+
+## License
+
+[MIT](./LICENSE). This project isn't endorsed by Riot Games. League of Legends is a trademark of Riot Games, Inc.
