@@ -29,7 +29,9 @@ def main(draws: int, chains: int) -> None:
     fits = {name: fit(name, model, draws, chains) for name, model in models.items()}
 
     print("3. Compare them on unseen matches")
-    unseen = {name: chance_if_unseen(result, data.blue_won) for name, result in fits.items()}
+    loos = {name: az.loo(result, pointwise=True) for name, result in fits.items()}
+    unseen = {name: chance_if_unseen(loo, data.blue_won) for name, loo in loos.items()}
+    show_loo_table(loos)
     compare_models(fits, unseen, data.blue_won)
     plot_calibration(unseen, data.blue_won)
 
@@ -45,8 +47,16 @@ def check_prior(model: pm.Model) -> None:
     """Before seeing any result, does the model expect believable chances?"""
     with model:
         prior = pm.sample_prior_predictive(200, random_seed=42)
-    low, high = np.quantile(prior.prior["chance"], [0.05, 0.95])
-    print(f"   Before seeing results, M1 expects chances between {low:.0%} and {high:.0%}")
+    chances = 100 * prior.prior["chance"].to_numpy().ravel()
+    low, high = np.quantile(chances, [0.05, 0.95])
+    print(f"   Before seeing results, 90% of M1's chances are between {low:.0f}% and {high:.0f}%")
+
+    fig, ax = plt.subplots(figsize=(7, 3.8))
+    ax.hist(chances, bins=np.arange(0, 101, 5), color=BLUE, edgecolor="white",
+            weights=np.full(len(chances), 100 / len(chances)))
+    ax.set(xlim=(0, 100), xlabel="Chance that blue wins, before seeing any result (%)",
+           ylabel="Share of simulated matches (%)")
+    save(fig, ax, "0_prior_check.png", "Before the data, M1 expects balanced matches")
 
 
 def fit(name: str, model: pm.Model, draws: int, chains: int):
@@ -56,10 +66,13 @@ def fit(name: str, model: pm.Model, draws: int, chains: int):
                            nuts_sampler="nutpie", progressbar=False)
         pm.compute_log_likelihood(result, progressbar=False)
 
-    # Did it work? We want 0 divergences and R-hat close to 1 (the chains agree).
+    # Did it work? We want 0 divergences, R-hat close to 1 (the chains agree)
+    # and an effective sample size (ESS, how many independent draws we really have) above 400.
     learned = [v for v in ("blue_bonus", "spread", "strength", "matchup_values") if v in result.posterior]
-    r_hat = az.summary(result, var_names=learned, round_to="none")["r_hat"].max()
-    print(f"   {name}: {int(result.sample_stats['diverging'].sum())} divergences, R-hat at most {r_hat:.3f}")
+    summary = az.summary(result, var_names=learned, round_to="none")
+    print(f"   {name}: {int(result.sample_stats['diverging'].sum())} divergences, "
+          f"R-hat at most {summary['r_hat'].max():.3f}, "
+          f"ESS at least {min(summary['ess_bulk'].min(), summary['ess_tail'].min()):.0f}")
     return result
 
 
@@ -72,13 +85,20 @@ def draws_of(result, name: str) -> np.ndarray:
 # Compare
 
 
-def chance_if_unseen(result, blue_won: np.ndarray) -> np.ndarray:
+def show_loo_table(loos: dict) -> None:
+    """The standard ArviZ comparison. Pareto k under 0.7 means the PSIS-LOO estimate can be trusted."""
+    table = az.compare(loos, round_to="none")
+    print(table[["elpd", "elpd_diff", "dse", "p", "weight"]].astype(float).round(2).to_string())
+    print(f"   Highest Pareto k: {max(float(loo.pareto_k.max()) for loo in loos.values()):.2f}")
+
+
+def chance_if_unseen(loo, blue_won: np.ndarray) -> np.ndarray:
     """The chance that blue wins each match, as if the model had never seen that match.
 
     PSIS-LOO estimates how likely the real result was without that match in the data,
     so there is no need to fit the model 5,000 times. If red won, we flip the chance.
     """
-    chance_of_result = np.exp(az.loo(result, pointwise=True).elpd_i.to_numpy())
+    chance_of_result = np.exp(loo.elpd_i.to_numpy())
     return np.where(blue_won == 1, chance_of_result, 1 - chance_of_result)
 
 

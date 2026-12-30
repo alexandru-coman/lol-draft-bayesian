@@ -44,6 +44,21 @@ The strengths are learned from the match results. The Bayesian part is that ever
 
 *0 means no better than ignoring the draft. Higher is better.
 
+### The best model (M1) in formulas
+
+```math
+\begin{aligned}
+y_i &\sim \text{Bernoulli}(p_i) \\
+\text{logit}(p_i) &= \beta + \sum_{c \,\in\, \text{blue}_i} \theta_c - \sum_{c \,\in\, \text{red}_i} \theta_c \\
+\theta_c &\sim \text{Normal}(0, \sigma) \\
+\sigma &\sim \text{HalfNormal}(0.25), \quad \beta \sim \text{Normal}(0, 0.25)
+\end{aligned}
+```
+
+- `y` is 1 if blue won match `i`, and `p` is the chance of that.
+- `β` is the blue side bonus, and `θ` is the strength of a champion.
+- `σ` is the caution: how different champions really are. M0 fixes it at 0.25, while M1 learns it from the matches and finds about 0.08, three times smaller.
+
 ## What I found
 
 **1. Caution helps, extra detail doesn't.** M0 is no better than ignoring the draft. Adding caution (M1) makes the draft useful. Adding roles (M2) and class matchups (M3) brings no improvement, so the simpler M1 wins.
@@ -59,6 +74,17 @@ The strengths are learned from the match results. The Bayesian part is that ever
 ![The 5 strongest and 5 weakest champions](plots/3_champions.png)
 
 **4. The choice of champion probably matters most for ADC.** M2 gives this a 65% probability, so it is a hint and not a proof.
+
+## Checks
+
+| Check | Question it answers | Result |
+| --- | --- | --- |
+| **Prior predictive check** | Are the starting beliefs reasonable? | Before seeing any result, 90% of M1's chances are between 20% and 80% |
+| **Convergence** | Did the sampling work? | All models: 0 divergences, R-hat at most 1.011, ESS at least 561 |
+| **Pareto k** | Can the PSIS-LOO comparison be trusted? | The highest is 0.38, and under 0.7 is good |
+| **Calibration** | Do the predicted chances match reality? | Yes for M1, no for M0 (second plot above) |
+
+![Chances that M1 expects before seeing any result](plots/0_prior_check.png)
 
 ## Limits
 
@@ -107,7 +133,8 @@ python fetch_data.py 5000
 - **89% interval**: the true value is inside it with 89% probability, according to the model.
 - **PSIS-LOO**: estimates how well a model predicts each match as if it had not seen it, without fitting the model 5,000 times. All the "unseen" results here use it.
 - **Prediction score**: the sum of the log of the chance given to the real result (elpd). Being sure and wrong costs the most.
-- **R-hat and divergences**: checks that the sampling worked. All four models have 0 divergences and an R-hat of about 1.01 or less.
+- **Divergences, R-hat and ESS**: checks that the sampling worked. Divergences are steps where the sampler got lost, R-hat close to 1 means the 4 independent runs agree, and ESS is how many independent draws we really have.
+- **Pareto k**: for each match, how reliable its PSIS-LOO estimate is.
 
 </details>
 
