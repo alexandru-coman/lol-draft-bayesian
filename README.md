@@ -111,6 +111,7 @@ python run_analysis.py
 | `models.py` | Step 3: the four models |
 | `run_analysis.py` | Step 4: fits the models, compares them and draws the plots |
 | `predict.py` | Demo: uses the strengths saved in `strengths.csv` |
+| `presentation/` | The slides: PowerPoint with speaker notes in Romanian, and a PDF without notes |
 
 <details>
 <summary><b>Collect new matches</b></summary>
