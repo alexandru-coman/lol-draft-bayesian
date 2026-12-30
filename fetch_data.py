@@ -1,4 +1,15 @@
-"""Minimalist Riot Match-V5 crawler for EUW Diamond+ on a single patch."""
+"""Step 1 (optional): download matches from Riot into lol_draft.db.
+
+You only need this to collect new matches, because the repo already includes 5,000.
+
+How it works:
+    1. Start with about 200 Diamond players from the EUW ladder.
+    2. Look at the ranked matches of each player and keep the valid ones.
+    3. Add the other players from those matches to the list, and repeat.
+
+Only the first players are guaranteed to be Diamond: the rank of the others is not checked.
+Everything is saved as it goes, so you can stop with Ctrl+C and continue later.
+"""
 from collections import deque
 import os
 import sqlite3
@@ -14,13 +25,13 @@ DDRAGON = "https://ddragon.leagueoflegends.com"
 
 
 def patch_tuple(version: str) -> tuple[int, int]:
-    """Parse 'major.minor' from a version string like '16.23.625.1234'."""
+    """Turn a version like '16.23.625.1234' into (16, 23), so patches can be compared."""
     parts = version.split(".")[:2]
     return (int(parts[0]), int(parts[1])) if len(parts) == 2 and all(p.isdigit() for p in parts) else (0, 0)
 
 
 def sync_champions(conn: sqlite3.Connection) -> str:
-    """Fetch current patch version and champion primary classes from Data Dragon."""
+    """Save the main class of every champion (Mage, Tank...) and return the current patch."""
     latest = requests.get(f"{DDRAGON}/api/versions.json", timeout=15).json()[0]
     patch = os.environ.get("LOL_PATCH") or ".".join(latest.split(".")[:2])
     champs = requests.get(f"{DDRAGON}/cdn/{latest}/data/en_US/champion.json", timeout=15).json()["data"]
@@ -33,7 +44,7 @@ def sync_champions(conn: sqlite3.Connection) -> str:
 
 
 def init_db(db_path: str) -> sqlite3.Connection:
-    """Create SQLite tables for matches, champions, and crawler resume state."""
+    """Open the database and create its tables. The seen_ tables let us continue after a stop."""
     conn = sqlite3.connect(db_path)
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS matches (
@@ -54,7 +65,7 @@ def init_db(db_path: str) -> sqlite3.Connection:
 
 
 def riot_get(session: requests.Session, url: str) -> dict | list | None:
-    """Rate-limited GET (<= 100 req / 2 min dev limit) with 429 Retry-After handling."""
+    """Ask Riot for something, slowly: the limit is 100 requests every 2 minutes."""
     for attempt in range(5):
         time.sleep(1.22)
         resp = session.get(url, timeout=15)
@@ -62,11 +73,11 @@ def riot_get(session: requests.Session, url: str) -> dict | list | None:
             return resp.json()
         if resp.status_code in (401, 403):
             raise SystemExit(f"Riot API auth error ({resp.status_code}). Check RIOT_API_KEY.")
-        if resp.status_code == 429:
+        if resp.status_code == 429:  # too many requests: wait as long as Riot asks
             wait = int(resp.headers.get("Retry-After", 5)) + 1
             print(f"[429] Rate limit hit, sleeping {wait}s...")
             time.sleep(wait)
-        elif resp.status_code >= 500:
+        elif resp.status_code >= 500:  # problem on Riot's side: wait and try again
             time.sleep(2 ** attempt)
         else:
             return None
@@ -74,7 +85,11 @@ def riot_get(session: requests.Session, url: str) -> dict | list | None:
 
 
 def parse_match(data: dict, target_patch: str) -> tuple[tuple | None, str]:
-    """Validate Queue 420, patch, >=10m non-remake, and 5 distinct roles per team."""
+    """Keep a match only if it is usable, and turn it into one database row.
+
+    Usable means: ranked solo/duo (queue 420), the right patch, at least 10 minutes,
+    not a remake, and exactly one player in each of the 5 roles on both teams.
+    """
     info = data.get("info", {})
     gv = info.get("gameVersion", "")
     if patch_tuple(gv) < patch_tuple(target_patch):
@@ -88,10 +103,11 @@ def parse_match(data: dict, target_patch: str) -> tuple[tuple | None, str]:
     if len(participants) != 10 or any(p.get("gameEndedInEarlySurrender") for p in participants):
         return None, "remake"
 
-    teams = {100: {}, 200: {}}
+    teams = {100: {}, 200: {}}  # Riot calls the blue team 100 and the red team 200
     for p in participants:
         tid, pos = p.get("teamId"), p.get("teamPosition")
         if tid in teams and pos in ROLES:
+            # Riot spells this champion in two ways
             champ = "Fiddlesticks" if p["championName"] == "FiddleSticks" else p["championName"]
             teams[tid][pos] = champ
 
@@ -108,7 +124,7 @@ def parse_match(data: dict, target_patch: str) -> tuple[tuple | None, str]:
 
 
 def seed_diamond_players(session: requests.Session, seen_players: set[str]) -> deque[str]:
-    """Fetch unseen Diamond+ PUUIDs from EUW Ranked Solo/Duo ladder."""
+    """Get the first players (about 200) from the Diamond ladder. A puuid is a player's id."""
     queue = deque()
     for page in range(1, 10):
         for div in ("I", "II", "III", "IV"):
@@ -120,7 +136,7 @@ def seed_diamond_players(session: requests.Session, seen_players: set[str]) -> d
 
 
 def crawl(target_matches: int = 5000) -> None:
-    """Collect valid EUW Diamond+ matches into SQLite with automatic resume."""
+    """Go from player to player and save valid matches until we have enough."""
     api_key = os.environ.get("RIOT_API_KEY")
     if not api_key:
         raise SystemExit("Set RIOT_API_KEY first (e.g. $env:RIOT_API_KEY='RGAPI-...').")
@@ -159,12 +175,12 @@ def crawl(target_matches: int = 5000) -> None:
                 if not data:
                     continue
                 row, status = parse_match(data, patch)
-                if status == "older_patch":
+                if status == "older_patch":  # newest first, so the rest are older too
                     break
                 if status == "ok":
                     conn.execute("INSERT OR IGNORE INTO matches VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
                     saved += 1
-                    if len(queue) < 500:
+                    if len(queue) < 500:  # also visit the other players from this match
                         queue.extend(p for p in data["metadata"]["participants"] if p not in seen_players)
                     if saved % 25 == 0 or saved == target_matches:
                         conn.commit()

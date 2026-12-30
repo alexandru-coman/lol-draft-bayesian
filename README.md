@@ -1,26 +1,75 @@
-# Bayesian model of League of Legends drafts
+# Does the draft decide a League of Legends match?
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-How much does the draft decide a League of Legends match? This project fits three Bayesian models in [PyMC](https://www.pymc.io/) to ranked matches (EUW, Diamond and above, a single patch) and compares them.
+**Only a little.** I trained Bayesian models on 5,000 ranked matches to guess the winner from the 10 champions alone. On matches it has not seen, the best model is right **53.1%** of the time. Always guessing red is right 51.1% of the time.
 
-## Models
+## Try it
 
-| Model | Idea |
-| --- | --- |
-| **M0** | Bradley-Terry: one strength per champion, plus a blue side effect |
-| **M1** | Hierarchical: one strength per champion and role, with partial pooling within each role |
-| **M2** | M1 plus an antisymmetric matrix (`W = -Wᵀ`) for matchups between champion classes |
+This needs only Python, with nothing to install:
 
-The analysis runs a prior predictive check, samples with NUTS, compares the models with PSIS-LOO, and checks how well the predicted win probabilities are calibrated (Brier score).
+```
+> python predict.py Jax LeeSin Ahri Ezreal Thresh vs Garen Vi Syndra Jinx Lulu
 
-![Model comparison with PSIS-LOO](plots/02_loo_compare.png)
+BLUE                  RED
+Jax            -3.3   Garen          +0.1
+LeeSin         -0.6   Vi             -0.2
+Ahri           +2.0   Syndra         -0.4
+Ezreal         -4.5   Jinx           +0.3
+Thresh         +0.5   Lulu           -1.8
 
-![Calibration of the predicted win probabilities](plots/03_calibration_ppc.png)
+Blue side bonus: -1.0
+Blue wins: 45%   Red wins: 55%
+```
 
-## Run
+Each number is how much the champion changes the chance to win, in percentage points. Swap Ezreal for Velkoz and blue goes from 45% to 52%. That replaces the weakest champion with the strongest, so no single swap changes more.
 
-The repo already includes a match database (`lol_draft.db`), so you can go straight to the analysis:
+## How it works
+
+```
+score  = blue side bonus + strength of blue's 5 champions - strength of red's 5 champions
+chance = sigmoid(score)        a score of 0 means 50%
+```
+
+The strengths are learned from the match results. The Bayesian part is that every champion **starts as average**, and only moves away from average if the matches give enough evidence. The result is a strength plus how unsure we are about it.
+
+## Four models, one new idea each
+
+| Model | New idea | Score on unseen matches* | Statistical name |
+| --- | --- | --- | --- |
+| **M0** | Every champion has a strength | -12.6 | Bradley-Terry |
+| **M1** (best) | **+ caution**: learn how different champions really are, and keep them close to average without enough evidence | **+15.8** | Hierarchical, partial pooling |
+| **M2** | + roles: a different strength in each role | +10.5 | Hierarchical by role |
+| **M3** | + class matchups, like rock-paper-scissors | +12.3 | Antisymmetric matrix |
+
+*0 means no better than ignoring the draft. Higher is better.
+
+## What I found
+
+**1. Caution helps, extra detail doesn't.** M0 is no better than ignoring the draft. Adding caution (M1) makes the draft useful. Adding roles (M2) and class matchups (M3) brings no improvement, so the simpler M1 wins.
+
+![Score of each model compared with ignoring the draft](plots/1_models.png)
+
+**2. M0 fails because it is too sure of itself.** In the 1,000 matches where it believes in blue the most, it gives blue a 61% chance on average, but blue wins only 53%. M1 says 55% in its own top 1,000, and blue wins 53%.
+
+![Predicted chance against real win rate for M0 and M1](plots/2_calibration.png)
+
+**3. Most champions are too close to average to tell apart.** Only 6 of 173 are clearly stronger (Leona, Nami) or weaker (Jax, Smolder, Sylas, Ezreal).
+
+![The 5 strongest and 5 weakest champions](plots/3_champions.png)
+
+**4. The choice of champion probably matters most for ADC.** M2 gives this a 65% probability, so it is a hint and not a proof.
+
+## Limits
+
+- The gain from the draft is small: M1's score is +15.8 with a standard error of 5.8.
+- The models know nothing about the players' skill or how well the champions of a team work together.
+- All matches are from one patch (16.23), and strengths change with every patch.
+- The matches come from Diamond players and the people they played with. 4,988 are from the EUW server and 12 from EUNE.
+
+## Run the full analysis
+
+The matches are included. This fits the four models and redraws the plots in 2 to 3 minutes:
 
 ```bash
 git clone https://github.com/alexandru-coman/lol-draft-bayesian.git
@@ -29,19 +78,38 @@ pip install -r requirements.txt
 python run_analysis.py
 ```
 
-To collect new matches, set your [Riot API key](https://developer.riotgames.com/) and choose how many you want:
+| File | What it does |
+| --- | --- |
+| `fetch_data.py` | Step 1 (optional): downloads matches from Riot into `lol_draft.db` |
+| `load_data.py` | Step 2: reads the matches and turns names into numbers |
+| `models.py` | Step 3: the four models |
+| `run_analysis.py` | Step 4: fits the models, compares them and draws the plots |
+| `predict.py` | Demo: uses the strengths saved in `strengths.csv` |
+
+<details>
+<summary><b>Collect new matches</b></summary>
+
+Set your [Riot API key](https://developer.riotgames.com/) and choose how many matches you want in total. In PowerShell:
 
 ```powershell
 $env:RIOT_API_KEY = "RGAPI-..."
 python fetch_data.py 5000
 ```
 
-## Files
+</details>
 
-- `fetch_data.py`: downloads matches (Riot Match-V5) and champion classes (Data Dragon) into SQLite
-- `models.py`: the three PyMC models
-- `run_analysis.py`: checks, sampling, comparison and plots
-- `plots/`: the generated figures
+<details>
+<summary><b>The technical terms, in plain words</b></summary>
+
+- **Prior**: what the model believes before seeing any match. Here: champions are about equal.
+- **Partial pooling**: rarely played picks are pulled towards the average, so 3 lucky wins don't look like a strong champion. This is the "caution" in M1.
+- **NUTS**: the algorithm that draws thousands of possible strengths, more often the ones that explain the results well. I run it with [PyMC](https://www.pymc.io/) and nutpie.
+- **89% interval**: the true value is inside it with 89% probability, according to the model.
+- **PSIS-LOO**: estimates how well a model predicts each match as if it had not seen it, without fitting the model 5,000 times. All the "unseen" results here use it.
+- **Prediction score**: the sum of the log of the chance given to the real result (elpd). Being sure and wrong costs the most.
+- **R-hat and divergences**: checks that the sampling worked. All four models have 0 divergences and an R-hat of about 1.01 or less.
+
+</details>
 
 ## License
 

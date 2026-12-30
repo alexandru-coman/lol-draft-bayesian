@@ -1,93 +1,98 @@
-"""Minimalist PyMC models M0 (Bradley-Terry), M1 (Hierarchical), M2 (Antisymmetric Counter)."""
-import os
-import sqlite3
+"""Step 3: four models that guess who wins from the draft alone.
+
+They all use the same formula:
+
+    score  = blue side bonus + strength of blue's 5 champions - strength of red's 5 champions
+    chance = sigmoid(score)        a score of 0 means a 50% chance that blue wins
+
+Each model adds one idea to the one before it:
+
+    M0   every champion has a strength
+    M1   + caution: learn from the matches how different champions really are
+    M2   + roles: the same champion has a different strength in each role
+    M3   + class matchups: a bonus for mage against tank and so on, like rock-paper-scissors
+
+Normal("x", 0, 0.25) is a prior, what we believe before seeing any match:
+"x is probably close to 0 (average), give or take 0.25".
+"""
 import numpy as np
-import pandas as pd
 import pymc as pm
 import pytensor.tensor as pt
 
-DB_PATH = os.environ.get("DB_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "lol_draft.db")
-ROLES = ["top", "jungle", "mid", "adc", "sup"]
+from load_data import ROLES, Data, Ids
 
 
-def load_data(db_path: str = DB_PATH) -> dict:
-    """Load matches and champion classes from SQLite and encode integer indices."""
-    with sqlite3.connect(db_path) as conn:
-        df = pd.read_sql_query("SELECT * FROM matches", conn)
-        champ_cls = dict(conn.execute("SELECT name, primary_class FROM champions"))
-
-    b_cols = [f"blue_{r}" for r in ROLES]
-    r_cols = [f"red_{r}" for r in ROLES]
-    champs = sorted(pd.unique(df[b_cols + r_cols].to_numpy().ravel()))
-    c_idx = {c: i for i, c in enumerate(champs)}
-
-    pairs_seen = set()
-    pair_counts = {}
-    for side in ("blue", "red"):
-        for r in ROLES:
-            for c in df[f"{side}_{r}"]:
-                pairs_seen.add((c, r))
-                pair_counts[(c, r)] = pair_counts.get((c, r), 0) + 1
-
-    pairs = sorted(pairs_seen)
-    cr_idx = {p: i for i, p in enumerate(pairs)}
-    role_map = {r: i for i, r in enumerate(ROLES)}
-
-    classes = sorted(set(champ_cls.values()))
-    g_idx = {g: i for i, g in enumerate(classes)}
-
-    return {
-        "df": df,
-        "y": df["blue_win"].to_numpy(dtype=int),
-        "champs": champs,
-        "pairs": [f"{c} ({r})" for c, r in pairs],
-        "pair_counts": np.array([pair_counts[p] for p in pairs]),
-        "pair_role": np.array([role_map[r] for _, r in pairs], dtype=int),
-        "classes": classes,
-        "b_c": np.column_stack([df[f"blue_{r}"].map(c_idx).to_numpy() for r in ROLES]),
-        "r_c": np.column_stack([df[f"red_{r}"].map(c_idx).to_numpy() for r in ROLES]),
-        "b_cr": np.column_stack([df[f"blue_{r}"].map(lambda c, role=r: cr_idx[(c, role)]).to_numpy() for r in ROLES]),
-        "r_cr": np.column_stack([df[f"red_{r}"].map(lambda c, role=r: cr_idx[(c, role)]).to_numpy() for r in ROLES]),
-        "b_cls": np.column_stack([df[f"blue_{r}"].map(lambda c: g_idx[champ_cls[c]]).to_numpy() for r in ROLES]),
-        "r_cls": np.column_stack([df[f"red_{r}"].map(lambda c: g_idx[champ_cls[c]]).to_numpy() for r in ROLES]),
-    }
+def build_m0(data: Data) -> pm.Model:
+    """Every champion has a strength (Bradley-Terry model)."""
+    with pm.Model(coords={"champion": data.champion.names}) as model:
+        strength = pm.Normal("strength", 0, 0.25, dims="champion")
+        predict_winner(team_difference(strength, data.champion), data)
+    return model
 
 
-def build_m0(data: dict) -> pm.Model:
-    """M0: Global Bradley-Terry per champion (ignores role) + Blue Side bias."""
-    with pm.Model(coords={"champ": data["champs"]}) as m:
-        beta_blue = pm.Normal("beta_blue", 0, 0.25)
-        theta = pm.ZeroSumNormal("theta", sigma=0.25, dims="champ")
-        logit_p = beta_blue + theta[data["b_c"]].sum(axis=1) - theta[data["r_c"]].sum(axis=1)
-        p = pm.Deterministic("p", pm.math.sigmoid(logit_p))
-        pm.Bernoulli("y", p=p, observed=data["y"])
-    return m
+def build_m1(data: Data) -> pm.Model:
+    """M0 + caution (hierarchical model): the 0.25 is not fixed any more, it is learned as spread."""
+    with pm.Model(coords={"champion": data.champion.names}) as model:
+        spread = pm.HalfNormal("spread", 0.25)
+        strength = careful_strength(spread, "champion")
+        predict_winner(team_difference(strength, data.champion), data)
+    return model
 
 
-def build_hierarchical(data: dict, with_counter: bool = False) -> pm.Model:
-    """M1 (hierarchical champion-role) or M2 (+ antisymmetric 5x5 class counter W = -W^T)."""
-    coords = {
-        "role": ROLES,
-        "champ_role": data["pairs"],
-        "cls_blue": data["classes"],
-        "cls_red": data["classes"],
-    }
-    with pm.Model(coords=coords) as m:
-        beta_blue = pm.Normal("beta_blue", 0, 0.25)
-        sigma_r = pm.HalfNormal("sigma_r", 0.25, dims="role")
-        z = pm.Normal("z", 0, 1, dims="champ_role")
-        theta = pm.Deterministic("theta", sigma_r[data["pair_role"]] * z, dims="champ_role")
+def build_m2(data: Data) -> pm.Model:
+    """M1 + roles: a strength for every pick (champion in a role) and a spread for every role."""
+    with pm.Model(coords={"role": ROLES, "pick": data.pick.names}) as model:
+        spread = pm.HalfNormal("spread", 0.25, dims="role")
+        strength = careful_strength(spread[data.role_of_pick], "pick")
+        predict_winner(team_difference(strength, data.pick), data)
+    return model
 
-        logit_p = beta_blue + theta[data["b_cr"]].sum(axis=1) - theta[data["r_cr"]].sum(axis=1)
 
-        if with_counter:
-            g = len(data["classes"])
-            tri = np.triu_indices(g, k=1)
-            w_upper = pm.Normal("w_upper", 0, 0.05, shape=len(tri[0]))
-            w_raw = pt.set_subtensor(pt.zeros((g, g))[tri], w_upper)
-            w = pm.Deterministic("W", w_raw - w_raw.T, dims=("cls_blue", "cls_red"))
-            logit_p = logit_p + w[data["b_cls"][:, :, None], data["r_cls"][:, None, :]].sum(axis=(1, 2))
+def build_m3(data: Data) -> pm.Model:
+    """M2 + class matchups."""
+    with pm.Model(coords={"role": ROLES, "pick": data.pick.names}) as model:
+        spread = pm.HalfNormal("spread", 0.25, dims="role")
+        strength = careful_strength(spread[data.role_of_pick], "pick")
+        predict_winner(team_difference(strength, data.pick) + class_matchups(data), data)
+    return model
 
-        p = pm.Deterministic("p", pm.math.sigmoid(logit_p))
-        pm.Bernoulli("y", p=p, observed=data["y"])
-    return m
+
+# The parts the models are made of
+
+
+def team_difference(strength, ids: Ids):
+    """Total strength of the blue team minus total strength of the red team, for every match."""
+    return strength[ids.blue].sum(axis=1) - strength[ids.red].sum(axis=1)
+
+
+def predict_winner(difference, data: Data) -> None:
+    """Add the blue side bonus, turn the score into a chance and compare it with the real results."""
+    blue_bonus = pm.Normal("blue_bonus", 0, 0.25)
+    chance = pm.Deterministic("chance", pm.math.sigmoid(blue_bonus + difference))
+    pm.Bernoulli("blue_won", p=chance, observed=data.blue_won)
+
+
+def careful_strength(spread, dim: str):
+    """Strengths that stay close to average unless the matches say otherwise (partial pooling).
+
+    A small spread pulls every strength towards 0, and rarely played champions the most.
+    spread * standard normal is the same as Normal(0, spread), but easier to sample.
+    """
+    standard = pm.Normal("standard", 0, 1, dims=dim)
+    return pm.Deterministic("strength", spread * standard, dims=dim)
+
+
+def class_matchups(data: Data):
+    """Total bonus from the 25 pairs (blue champion, red champion) of every match.
+
+    If mages get +0.05 against tanks, tanks get -0.05 against mages. So only the upper half
+    of the class table is learned, and the lower half is its mirror with a minus sign.
+    """
+    n = len(data.champion_class.names)
+    upper_half = np.triu_indices(n, k=1)
+    values = pm.Normal("matchup_values", 0, 0.05, shape=len(upper_half[0]))
+    half = pt.set_subtensor(pt.zeros((n, n))[upper_half], values)
+    table = pm.Deterministic("matchup", half - half.T)
+
+    blue, red = data.champion_class.blue, data.champion_class.red
+    return table[blue[:, :, None], red[:, None, :]].sum(axis=(1, 2))
